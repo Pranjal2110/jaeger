@@ -22,7 +22,7 @@ var PaginationGate = featuregate.GlobalRegistry().MustRegister(
 			"service reports the backend as not paginated, and a span search returns no "+
 			"continuation token. Whether a search continues past its first page depends on the "+
 			"storage backend: the trace searches of Elasticsearch, OpenSearch and ClickHouse "+
-			"return a single page.",
+			"return a single page, except the trace summary search of ClickHouse.",
 	),
 	featuregate.WithRegisterReferenceURL("https://github.com/jaegertracing/jaeger/blob/main/docs/rfc/0014-search-result-pagination.md"),
 )

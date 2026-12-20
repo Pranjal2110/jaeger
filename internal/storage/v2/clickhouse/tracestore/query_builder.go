@@ -197,6 +197,50 @@ func (r *Reader) buildFindTraceIDsQuery(
 	// Build the inner subquery that finds distinct trace IDs from spans.
 	inner := r.newSQLBuilder()
 	inner.WriteString(sql.SearchTraceIDsBase)
+	args, err := r.appendTraceSearchConditions(ctx, inner, query)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	inner.appendClause("LIMIT ?")
+	args = append(args, limit)
+
+	return inner, args, nil
+}
+
+// buildFindTraceIDPageQuery selects the sort values of the traces that have a span matching
+// the query. The continuation is a HAVING condition, because a condition on the span rows
+// would drop the latest spans of a trace that an earlier page returned and return the trace
+// again. It returns the builder, which holds the statement and its attribute comparisons.
+func (r *Reader) buildFindTraceIDPageQuery(
+	ctx context.Context,
+	query tracestore.TraceQueryParams,
+	page pageRequest,
+) (*sqlBuilder, []any, error) {
+	q := r.newSQLBuilder()
+	q.WriteString(sql.SelectTraceIDPage)
+	args, err := r.appendTraceSearchConditions(ctx, q, query)
+	if err != nil {
+		return nil, nil, err
+	}
+	q.appendClause("GROUP BY s.trace_id")
+	if page.after != nil {
+		q.appendClause("HAVING ")
+		args = q.appendContinuation(args, page.sort, page.after)
+	}
+	q.appendOrderBy(page.sort)
+	q.appendClause("LIMIT ?")
+	args = append(args, page.rowLimit())
+	return q, args, nil
+}
+
+// appendTraceSearchConditions writes the conditions of a trace search on a span row, as AND
+// clauses of a WHERE that already has a predicate, and returns their arguments.
+func (r *Reader) appendTraceSearchConditions(
+	ctx context.Context,
+	q *sqlBuilder,
+	query tracestore.TraceQueryParams,
+) ([]any, error) {
 	args := []any{}
 
 	if query.Filter != nil {
@@ -205,47 +249,43 @@ func (r *Reader) buildFindTraceIDsQuery(
 		// rather than combined. A remote-storage client reaches this reader without that
 		// check, so it is repeated rather than letting the legacy fields be dropped silently.
 		if err := query.EnsureFilterStandsAlone(); err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		var err error
-		if args, err = r.appendFilter(ctx, inner, args, query.Filter); err != nil {
-			return nil, nil, err
+		if args, err = r.appendFilter(ctx, q, args, query.Filter); err != nil {
+			return nil, err
 		}
-		args = inner.appendTimeRange(args, query.StartTimeMin, query.StartTimeMax)
+		args = q.appendTimeRange(args, query.StartTimeMin, query.StartTimeMax)
 	} else {
 		if query.ServiceName != "" {
-			inner.appendAnd("s.service_name = ?")
+			q.appendAnd("s.service_name = ?")
 			args = append(args, query.ServiceName)
 		}
 		if query.OperationName != "" {
-			inner.appendAnd("s.name = ?")
+			q.appendAnd("s.name = ?")
 			args = append(args, query.OperationName)
 		}
 		if query.DurationMin > 0 {
-			inner.appendAnd("s.duration >= ?")
+			q.appendAnd("s.duration >= ?")
 			args = append(args, query.DurationMin.Nanoseconds())
 		}
 		if query.DurationMax > 0 {
-			inner.appendAnd("s.duration <= ?")
+			q.appendAnd("s.duration <= ?")
 			args = append(args, query.DurationMax.Nanoseconds())
 		}
-		args = inner.appendTimeRange(args, query.StartTimeMin, query.StartTimeMax)
+		args = q.appendTimeRange(args, query.StartTimeMin, query.StartTimeMax)
 
 		attributeMetadata, err := r.getAttributeMetadata(ctx, query.Attributes)
 		if err != nil {
-			return nil, nil, fmt.Errorf("failed to get attribute metadata: %w", err)
+			return nil, fmt.Errorf("failed to get attribute metadata: %w", err)
 		}
 
-		args, err = inner.buildAttributeConditions(args, query.Attributes, attributeMetadata)
+		args, err = q.buildAttributeConditions(args, query.Attributes, attributeMetadata)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 	}
-
-	inner.appendClause("LIMIT ?")
-	args = append(args, limit)
-
-	return inner, args, nil
+	return args, nil
 }
 
 // appendFilter lowers a structured filter as one more AND clause of a WHERE that already has a

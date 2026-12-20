@@ -389,6 +389,16 @@ const SearchTraceIDsBase = `SELECT DISTINCT
 FROM spans s
 WHERE 1=1`
 
+// SelectTraceIDPage is the start of the statement that finds one page of the traces that have
+// a matching span. It selects, for each trace, the latest start time among its matching spans
+// and the trace ID, which are the values that order the pages. The caller appends the
+// conditions of the search, the GROUP BY on the trace ID, and the clauses that page.
+const SelectTraceIDPage = `SELECT
+    max(s.start_time),
+    s.trace_id
+FROM spans s
+WHERE 1=1`
+
 // SelectTraceSummaries computes one summary row per trace from the spans that the appended
 // WHERE clause selects. The caller binds the trace IDs as values, because ClickHouse by
 // default rejects a subquery when it and the outer query both read a Distributed table. An

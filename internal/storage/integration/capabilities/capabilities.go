@@ -252,9 +252,8 @@ func clickHouseSkipList() []string {
 		// The span search orders by the built-in span fields only; no backend orders by an
 		// attribute yet.
 		spanAttributeOrderingTest,
-		// The trace searches do not page yet.
+		// FindTraceIDs does not page yet.
 		traceIDPaginationTest,
-		summaryPaginationTest,
 	}
 }
 

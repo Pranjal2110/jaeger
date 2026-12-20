@@ -46,6 +46,28 @@ const (
 
 var _ tracestore.Reader = (*Reader)(nil)
 
+// traceIDPageSort orders the traces of a paginated trace search: the latest start time among
+// the spans of a trace that match the query, most recent first, and then the trace ID
+// (RFC 0014 §3.3).
+var traceIDPageSort = []sortTerm{
+	{
+		column:         columnStartTime,
+		descending:     true,
+		isGroupMaximum: true,
+	},
+	{
+		column: columnTraceID,
+	},
+}
+
+// traceIDPageRow is a row of the statement that pages the trace IDs. Its fields are the
+// columns of sql.SelectTraceIDPage, which are the values of the terms of traceIDPageSort, in
+// their order.
+type traceIDPageRow struct {
+	latestStartTime time.Time
+	traceID         string
+}
+
 type ReaderConfig struct {
 	// DefaultSearchDepth is the default number of trace IDs to return when searching for traces.
 	// This value is used when the SearchDepth field in TraceQueryParams is not set.
@@ -203,9 +225,10 @@ func (*Reader) SearchCapabilities(context.Context) (tracestore.SearchCapabilitie
 		// the continuation predicate and the cursor alike (RFC 0016 §6.3).
 		SpanSearch:  true,
 		SpanSorting: true,
-		// FindSpans pages with a keyset cursor over its sort key. The capability covers the
-		// trace searches as well, which do not page yet: they serve one page bounded by the
-		// page size and refuse a token (TraceQueryParams.ReplacePaginationWithDepth).
+		// FindSpans and FindTraceSummaries page with a keyset cursor over their sort keys. The
+		// capability covers FindTraceIDs as well, which does not page yet: it serves one page
+		// bounded by the page size and refuses a token
+		// (TraceQueryParams.ReplacePaginationWithDepth).
 		Paginated: true,
 	}, nil
 }
@@ -308,7 +331,7 @@ func (r *Reader) FindTraceIDs(
 			return
 		}
 
-		// The trace searches do not page yet, so the page is the last one (RFC 0014 M3).
+		// FindTraceIDs does not page yet, so the page is the last one.
 		for _, trace := range traceIDs {
 			if !yield(tracestore.PageChunk[[]tracestore.FoundTraceID]{Results: []tracestore.FoundTraceID{trace}}, nil) {
 				return
@@ -318,7 +341,7 @@ func (r *Reader) FindTraceIDs(
 }
 
 // findBoundedTraceIDs runs the search and attaches each trace's global bounds. Every trace
-// search of the reader calls it.
+// search of the reader calls it, except a paginated summary search.
 func (r *Reader) findBoundedTraceIDs(ctx context.Context, query tracestore.TraceQueryParams) ([]tracestore.FoundTraceID, error) {
 	ids, err := r.queryCandidateTraceIDs(ctx, query)
 	if err != nil {
@@ -328,6 +351,57 @@ func (r *Reader) findBoundedTraceIDs(ctx context.Context, query tracestore.Trace
 		return nil, nil
 	}
 	return r.attachTraceBounds(ctx, ids)
+}
+
+// findBoundedTraceIDPage returns one page of the IDs of the traces matching query, in the
+// order of traceIDPageSort and with each trace's global bounds, and the token that resumes
+// the search after them.
+func (r *Reader) findBoundedTraceIDPage(
+	ctx context.Context,
+	query tracestore.TraceQueryParams,
+) ([]tracestore.FoundTraceID, tracestore.PageToken, error) {
+	// The page size replaces the search depth as the bound on the traces returned, so the
+	// maximum search depth bounds it too.
+	maxPageSize := min(tracestore.MaxPageSize, r.config.MaxSearchDepth)
+	page, err := newPageRequest(query.Fingerprint, *query.Pagination, traceIDPageSort, maxPageSize)
+	if err != nil {
+		return nil, "", err
+	}
+	q, args, err := r.buildFindTraceIDPageQuery(ctx, query, page)
+	if err != nil {
+		return nil, "", fmt.Errorf("failed to build query: %w", err)
+	}
+	var pageRows []traceIDPageRow
+	err = r.runStatement(ctx, statementTraceIDPage, q.String(), args, q.attributeComparisons, func(rows driver.Rows) error {
+		var row traceIDPageRow
+		if err := rows.Scan(&row.latestStartTime, &row.traceID); err != nil {
+			return fmt.Errorf("failed to scan row: %w", err)
+		}
+		pageRows = append(pageRows, row)
+		return nil
+	})
+	if err != nil {
+		return nil, "", err
+	}
+	pageRows, token, err := cutPage(page, pageRows, func(row traceIDPageRow) sortCursor {
+		return sortCursor{row.latestStartTime.UnixNano(), row.traceID}
+	})
+	if err != nil {
+		return nil, "", err
+	}
+	if len(pageRows) == 0 {
+		return nil, "", nil
+	}
+	traceIDs := make([]tracestore.FoundTraceID, len(pageRows))
+	for i, row := range pageRows {
+		if traceIDs[i].TraceID, err = jptrace.TraceIDFromString(row.traceID); err != nil {
+			return nil, "", fmt.Errorf("failed to decode trace ID: %w", err)
+		}
+	}
+	if traceIDs, err = r.attachTraceBounds(ctx, traceIDs); err != nil {
+		return nil, "", err
+	}
+	return traceIDs, token, nil
 }
 
 // queryCandidateTraceIDs runs the bounded search statement and returns IDs without bounds. The

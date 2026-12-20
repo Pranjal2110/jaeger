@@ -54,6 +54,8 @@ type Configuration struct {
 	DefaultSearchDepth uint32 `mapstructure:"default_search_depth"`
 	// MaxSearchDepth is the maximum allowed search depth for queries.
 	// This limits the number of trace IDs that can be returned when searching for traces.
+	// It also caps the page size of a paginated summary search, which is clamped to it and
+	// not refused.
 	MaxSearchDepth uint32 `mapstructure:"max_search_depth"`
 	// AttributeMetadataCacheTTL is the time-to-live for cached attribute metadata entries.
 	// Attribute metadata maps attribute keys to their stored types and levels,

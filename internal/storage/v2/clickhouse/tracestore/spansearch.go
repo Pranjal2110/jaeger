@@ -38,10 +38,22 @@ var spanSortColumns = map[string]spanSortColumn{
 	expression.SpanFieldSpanID:    columnSpanID,
 }
 
-// sortTerm is one term of a span search's ORDER BY: a spans table column and its direction.
+// sortTerm is one term of an ORDER BY: a spans table column and its direction.
 type sortTerm struct {
 	column     spanSortColumn
 	descending bool
+	// isGroupMaximum is true in a statement that groups the span rows, where the term is the
+	// largest value of the column in a group.
+	isGroupMaximum bool
+}
+
+// expressionSQL returns the expression that the ORDER BY and the continuation predicate
+// compare.
+func (c sortTerm) expressionSQL() string {
+	if c.isGroupMaximum {
+		return "max(s." + string(c.column) + ")"
+	}
+	return "s." + string(c.column)
 }
 
 // placeholder is the bound parameter the term's column compares against.
@@ -213,7 +225,7 @@ func (q *sqlBuilder) appendOrderBy(sort []sortTerm) {
 		if i > 0 {
 			q.WriteString(", ")
 		}
-		q.WriteString("s." + string(term.column))
+		q.WriteString(term.expressionSQL())
 		if term.descending {
 			q.WriteString(" DESC")
 		} else {
@@ -231,7 +243,7 @@ func (q *sqlBuilder) appendContinuation(args []any, sort []sortTerm, key []any) 
 	if term.descending {
 		past = "<"
 	}
-	column := "s." + string(term.column)
+	column := term.expressionSQL()
 	if len(sort) == 1 {
 		q.WriteString(column + " " + past + " " + term.placeholder())
 		return append(args, key[0])

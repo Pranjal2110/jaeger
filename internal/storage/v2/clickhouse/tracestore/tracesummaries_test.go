@@ -22,6 +22,8 @@ import (
 	"github.com/jaegertracing/jaeger/internal/testutils"
 )
 
+const traceIDHex3 = "00000000000000000000000000000003"
+
 // summaryRows are the rows that the summary statement returns for the first two test traces.
 // The second trace comes first, and every test finds the trace IDs in the opposite order.
 var summaryRows = []dbmodel.TraceSummary{
@@ -73,6 +75,18 @@ var (
 	}
 )
 
+func scanTraceIDPageFn() func(dest any, src []any) error {
+	return func(dest any, src []any) error {
+		ptrs, ok := dest.([]any)
+		if !ok || len(ptrs) != 2 {
+			return fmt.Errorf("expected 2 destination arguments, got %v", dest)
+		}
+		*ptrs[0].(*time.Time) = src[0].(time.Time)
+		*ptrs[1].(*string) = src[1].(string)
+		return nil
+	}
+}
+
 func scanTraceSummaryFn() func(dest any, src dbmodel.TraceSummary) error {
 	return func(dest any, src dbmodel.TraceSummary) error {
 		ptr, ok := dest.(*dbmodel.TraceSummary)
@@ -84,11 +98,15 @@ func scanTraceSummaryFn() func(dest any, src dbmodel.TraceSummary) error {
 	}
 }
 
-// traceSummaryConn returns a connection that answers the two statements that follow the
-// search for the trace IDs: the bounds of the first test trace, and summaryRows. A test adds
-// the answer of the candidate search.
-func traceSummaryConn() *clickhousetest.Driver {
+// traceSummaryConn returns a connection that answers the three statements of a paginated
+// summary search: the page of trace IDs with the given rows, the bounds of the first test
+// trace, and summaryRows. A test of a query without Pagination adds the answer of the
+// candidate search.
+func traceSummaryConn(page ...[]any) *clickhousetest.Driver {
 	return &clickhousetest.Driver{QueryResponses: map[string]*clickhousetest.QueryResponse{
+		sql.SelectTraceIDPage: {
+			Rows: &clickhousetest.Rows[[]any]{Data: page, ScanFn: scanTraceIDPageFn()},
+		},
 		sql.SelectTraceIDTimestamps: {
 			Rows: &clickhousetest.Rows[[]any]{Data: testTraceIDsData[:1], ScanFn: scanTraceIDFn()},
 		},
@@ -133,30 +151,49 @@ func findTraceSummariesError(reader *Reader, query tracestore.TraceQueryParams) 
 	return nil
 }
 
-// TestFindTraceSummaries_SinglePage covers a query with Pagination. The summary search does
-// not page yet, so the page size bounds the candidate search as a search depth does, and the
-// summary search returns no token. The test snapshots the statement that summarizes the traces.
-func TestFindTraceSummaries_SinglePage(t *testing.T) {
-	conn := traceSummaryConn()
-	conn.QueryResponses[sql.SearchTraceIDsBase] = &clickhousetest.QueryResponse{
-		Rows: &clickhousetest.Rows[[]any]{Data: [][]any{{traceIDHex1}, {traceIDHex2}}, ScanFn: scanTraceIDFn()},
-	}
+// TestFindTraceSummaries_Pagination pages through three traces two at a time and snapshots
+// the statements: the first page of trace IDs, the summaries of that page, and the page that
+// resumes after the cursor.
+func TestFindTraceSummaries_Pagination(t *testing.T) {
+	latestStartTime1 := now.Add(-time.Second)
+	latestStartTime2 := now.Add(-2 * time.Second)
+	conn := traceSummaryConn(
+		[]any{latestStartTime1, traceIDHex1},
+		[]any{latestStartTime2, traceIDHex2},
+		[]any{now.Add(-3 * time.Second), traceIDHex3},
+	)
 	telset, _, spans := recordingTelemetry(t)
 	reader := NewReader(conn, NestedLayout{}, testReaderConfig, telset)
 
 	summaries, token := findTraceSummaries(t, reader, traceSummaryQuery(&tracestore.Pagination{PageSize: 2}))
 	assert.Equal(t, []tracestore.TraceSummary{summary1, summary2}, summaries,
-		"the summaries are in the order of the trace IDs found, whatever order the rows arrive in")
-	assert.Empty(t, token)
-	assert.Equal(t, []string{"trace_ids", "trace_bounds", "trace_summaries"}, endedSpanNames(spans))
+		"the summaries are in the order of the page, whatever order the rows arrive in")
+	require.NotEmpty(t, token)
+	assert.Equal(t, []string{"trace_id_page", "trace_bounds", "trace_summaries"}, endedSpanNames(spans))
 	require.Len(t, conn.RecordedQueries, 3)
 	assert.Equal(t, [][]any{
-		{"service-b", now.Add(-time.Hour).UnixNano(), now.UnixNano(), uint32(2)},
+		{"service-b", now.Add(-time.Hour).UnixNano(), now.UnixNano(), uint64(3)},
 		{[]string{traceIDHex1, traceIDHex2}},
 		{traceIDHex1, now.Add(-time.Hour).UnixNano(), now.UnixNano(), traceIDHex2},
-	}, conn.RecordedArgs, "the page size is the limit of the candidate search, and only the traces found are summarized")
+	}, conn.RecordedArgs, "the page fetches one row beyond its size, and only its own traces are summarized")
 
-	clickhousetest.VerifyQuerySnapshot(t, conn.RecordedQueries[2])
+	// The third trace has no summary row, as when its spans expired after the page was read.
+	conn.QueryResponses[sql.SelectTraceIDPage].Rows = &clickhousetest.Rows[[]any]{
+		Data:   [][]any{{now.Add(-3 * time.Second), traceIDHex3}},
+		ScanFn: scanTraceIDPageFn(),
+	}
+	conn.QueryResponses[sql.SelectTraceSummaries].Reset()
+	summaries, token = findTraceSummaries(t, reader, traceSummaryQuery(&tracestore.Pagination{PageSize: 2, PageToken: token}))
+	assert.Empty(t, summaries)
+	assert.Empty(t, token)
+	require.Len(t, conn.RecordedQueries, 6)
+	assert.Equal(t, []any{
+		"service-b", now.Add(-time.Hour).UnixNano(), now.UnixNano(),
+		latestStartTime2.UnixNano(), latestStartTime2.UnixNano(), traceIDHex2,
+		uint64(3),
+	}, conn.RecordedArgs[3], "the continuation resumes after the last trace of the first page")
+
+	clickhousetest.VerifyQuerySnapshot(t, conn.RecordedQueries[0], conn.RecordedQueries[2], conn.RecordedQueries[3])
 }
 
 // TestFindTraceSummaries_SearchDepth covers a query without Pagination, which summarizes the
@@ -180,21 +217,20 @@ func TestFindTraceSummaries_SearchDepth(t *testing.T) {
 	assert.Equal(t, []any{"service-b", now.Add(-time.Hour).UnixNano(), now.UnixNano(), uint32(7)}, conn.RecordedArgs[0])
 }
 
-// TestFindTraceSummaries_AttributeComparisons runs a search with an attribute filter. The
-// statement that searches reports the comparison, and no span carries the value searched for.
+// TestFindTraceSummaries_AttributeComparisons runs a paginated search with an attribute
+// filter. The statement that searches reports the comparison, and no span carries the value
+// searched for.
 func TestFindTraceSummaries_AttributeComparisons(t *testing.T) {
 	const searchedWord = "tell"
-	conn := traceSummaryConn()
-	conn.QueryResponses[sql.SearchTraceIDsBase] = &clickhousetest.QueryResponse{
-		Rows: &clickhousetest.Rows[[]any]{Data: [][]any{{traceIDHex1}}, ScanFn: scanTraceIDFn()},
-	}
+	conn := traceSummaryConn([]any{now, traceIDHex1})
 	telset, metricsFactory, spans := recordingTelemetry(t)
 	config := testReaderConfig
 	config.HoistedColumns = testHoistedColumns
 	reader := NewReader(conn, NestedLayout{}, config, telset)
 
 	summaries, _ := findTraceSummaries(t, reader, tracestore.TraceQueryParams{
-		Filter: p.Span().Attr("prompt").Fulltext(searchedWord),
+		Filter:     p.Span().Attr("prompt").Fulltext(searchedWord),
+		Pagination: &tracestore.Pagination{PageSize: 1},
 	})
 	require.Equal(t, []tracestore.TraceSummary{summary1}, summaries)
 
@@ -204,7 +240,7 @@ func TestFindTraceSummaries_AttributeComparisons(t *testing.T) {
 	}, counters)
 	assert.Equal(t,
 		[]string{"level=span operator=fulltext storage=hoisted_column text_index=true key=prompt"},
-		spanAttributes(endedSpan(t, spans, "trace_ids"))["clickhouse.attribute_comparisons"])
+		spanAttributes(endedSpan(t, spans, "trace_id_page"))["clickhouse.attribute_comparisons"])
 	assert.NotContains(t, spanAttributes(endedSpan(t, spans, "trace_summaries")), "clickhouse.attribute_comparisons",
 		"the statement that summarizes the traces compares no attribute")
 	for _, span := range spans.Ended() {
@@ -267,7 +303,7 @@ func TestFindTraceSummaries_GateDisabled(t *testing.T) {
 		{name: "depth-bounded"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			conn := traceSummaryConn()
+			conn := traceSummaryConn([]any{now, traceIDHex1}, []any{now, traceIDHex2})
 			conn.QueryResponses[sql.SearchTraceIDsBase] = &clickhousetest.QueryResponse{
 				Rows: &clickhousetest.Rows[[]any]{Data: [][]any{{traceIDHex1}, {traceIDHex2}}, ScanFn: scanTraceIDFn()},
 			}
@@ -287,6 +323,19 @@ func TestFindTraceSummaries_GateDisabled(t *testing.T) {
 }
 
 func TestFindTraceSummaries_Refusals(t *testing.T) {
+	fingerprint, err := traceSummaryQuery(&tracestore.Pagination{PageSize: 1}).Fingerprint()
+	require.NoError(t, err)
+	otherQuery := traceSummaryQuery(&tracestore.Pagination{PageSize: 1})
+	otherQuery.ServiceName = "service-a"
+	otherFingerprint, err := otherQuery.Fingerprint()
+	require.NoError(t, err)
+	otherToken, err := tracestore.NewPageToken(otherFingerprint, []byte("cursor"))
+	require.NoError(t, err)
+	mistypedKey, err := tracestore.EncodeSortKey([]any{"now", traceIDHex1})
+	require.NoError(t, err)
+	tokenWithMistypedKey, err := tracestore.NewPageToken(fingerprint, mistypedKey)
+	require.NoError(t, err)
+
 	tests := []struct {
 		name    string
 		query   tracestore.TraceQueryParams
@@ -294,10 +343,22 @@ func TestFindTraceSummaries_Refusals(t *testing.T) {
 		message string
 	}{
 		{
-			name:    "page token",
-			query:   traceSummaryQuery(&tracestore.Pagination{PageSize: 1, PageToken: "token"}),
-			wantErr: tracestore.ErrPaginationUnsupported,
-			message: "do not page yet",
+			name:    "token of another query",
+			query:   traceSummaryQuery(&tracestore.Pagination{PageSize: 1, PageToken: otherToken}),
+			wantErr: tracestore.ErrPaginationInvalid,
+			message: "different query",
+		},
+		{
+			name:    "cursor with a value of the wrong type",
+			query:   traceSummaryQuery(&tracestore.Pagination{PageSize: 1, PageToken: tokenWithMistypedKey}),
+			wantErr: tracestore.ErrPaginationInvalid,
+			message: "value 0 is not of type integer",
+		},
+		{
+			name:    "zero page size",
+			query:   traceSummaryQuery(&tracestore.Pagination{}),
+			wantErr: tracestore.ErrPaginationInvalid,
+			message: "page size must be greater than 0",
 		},
 		{
 			name: "filter beside a legacy field",
@@ -321,15 +382,64 @@ func TestFindTraceSummaries_Refusals(t *testing.T) {
 	}
 }
 
+// TestFindTraceSummaries_PageSizeClamp asks for more traces than a page may hold. The page is
+// clamped to the smaller of the maximum search depth and the maximum page size, and the
+// statement fetches one row beyond it.
+func TestFindTraceSummaries_PageSizeClamp(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		maxSearchDepth uint32
+		wantRowLimit   uint64
+	}{
+		{name: "maximum search depth", maxSearchDepth: 1000, wantRowLimit: 1001},
+		{name: "maximum page size", maxSearchDepth: tracestore.MaxPageSize + 5, wantRowLimit: uint64(tracestore.MaxPageSize) + 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn := traceSummaryConn()
+			config := testReaderConfig
+			config.MaxSearchDepth = tc.maxSearchDepth
+			reader := NewReader(conn, NestedLayout{}, config, telemetry.NoopSettings())
+			findTraceSummaries(t, reader, traceSummaryQuery(&tracestore.Pagination{PageSize: tracestore.MaxPageSize + 10}))
+			require.Len(t, conn.RecordedQueries, 1)
+			assert.Equal(t, []any{"service-b", now.Add(-time.Hour).UnixNano(), now.UnixNano(), tc.wantRowLimit}, conn.RecordedArgs[0])
+		})
+	}
+}
+
 func TestFindTraceSummaries_Errors(t *testing.T) {
 	boom := errors.New("boom")
+	pageRow := []any{now, traceIDHex1}
 	tests := []struct {
 		name string
 		// statement is the statement whose response fails.
 		statement string
 		response  *clickhousetest.QueryResponse
+		paginated bool
 		message   string
 	}{
+		{
+			name:      "page query fails",
+			statement: sql.SelectTraceIDPage,
+			response:  &clickhousetest.QueryResponse{Err: boom},
+			paginated: true,
+			message:   "failed to query a page of trace IDs: boom",
+		},
+		{
+			name:      "page scan fails",
+			statement: sql.SelectTraceIDPage,
+			response:  &clickhousetest.QueryResponse{Rows: &clickhousetest.Rows[[]any]{Data: [][]any{pageRow}, ScanErr: boom}},
+			paginated: true,
+			message:   "failed to scan row: boom",
+		},
+		{
+			name:      "page holds a malformed trace ID",
+			statement: sql.SelectTraceIDPage,
+			response: &clickhousetest.QueryResponse{
+				Rows: &clickhousetest.Rows[[]any]{Data: [][]any{{now, "invalid"}}, ScanFn: scanTraceIDPageFn()},
+			},
+			paginated: true,
+			message:   "failed to decode trace ID",
+		},
 		{
 			name:      "candidate query fails",
 			statement: sql.SearchTraceIDsBase,
@@ -340,12 +450,14 @@ func TestFindTraceSummaries_Errors(t *testing.T) {
 			name:      "bounds query fails",
 			statement: sql.SelectTraceIDTimestamps,
 			response:  &clickhousetest.QueryResponse{Err: boom},
+			paginated: true,
 			message:   "failed to query trace timestamps: boom",
 		},
 		{
 			name:      "summary query fails",
 			statement: sql.SelectTraceSummaries,
 			response:  &clickhousetest.QueryResponse{Err: boom},
+			paginated: true,
 			message:   "failed to query trace summaries: boom",
 		},
 		{
@@ -354,7 +466,8 @@ func TestFindTraceSummaries_Errors(t *testing.T) {
 			response: &clickhousetest.QueryResponse{
 				Rows: &clickhousetest.Rows[dbmodel.TraceSummary]{Data: summaryRows, ScanErr: boom},
 			},
-			message: "failed to scan row: boom",
+			paginated: true,
+			message:   "failed to scan row: boom",
 		},
 		{
 			name:      "summary holds a malformed trace ID",
@@ -365,17 +478,19 @@ func TestFindTraceSummaries_Errors(t *testing.T) {
 					ScanFn: scanTraceSummaryFn(),
 				},
 			},
-			message: "failed to decode trace ID",
+			paginated: true,
+			message:   "failed to decode trace ID",
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			conn := traceSummaryConn()
-			conn.QueryResponses[sql.SearchTraceIDsBase] = &clickhousetest.QueryResponse{
-				Rows: &clickhousetest.Rows[[]any]{Data: [][]any{{traceIDHex1}}, ScanFn: scanTraceIDFn()},
-			}
+			conn := traceSummaryConn(pageRow)
 			conn.QueryResponses[tt.statement] = tt.response
-			err := findTraceSummariesError(NewReader(conn, NestedLayout{}, testReaderConfig, telemetry.NoopSettings()), traceSummaryQuery(nil))
+			var pagination *tracestore.Pagination
+			if tt.paginated {
+				pagination = &tracestore.Pagination{PageSize: 1}
+			}
+			err := findTraceSummariesError(NewReader(conn, NestedLayout{}, testReaderConfig, telemetry.NoopSettings()), traceSummaryQuery(pagination))
 			require.ErrorContains(t, err, tt.message)
 		})
 	}

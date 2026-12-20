@@ -28,16 +28,17 @@ var nativeTraceSummariesGate = featuregate.GlobalRegistry().MustRegister(
 	featuregate.WithRegisterFromVersion("v2.24.0"),
 	featuregate.WithRegisterDescription(
 		"Computes trace summaries in ClickHouse, in statements that aggregate the spans of the "+
-			"matching traces. While it is disabled, the query service loads the matching "+
-			"traces and computes the summaries from them.",
+			"matching traces, and pages a paginated summary search. While it is disabled, the "+
+			"query service loads the matching traces and computes the summaries from them, and "+
+			"a paginated summary search returns a single page.",
 	),
 	featuregate.WithRegisterReferenceURL("https://github.com/jaegertracing/jaeger/pull/10588"),
 )
 
-// FindTraceSummaries returns, in one PageChunk, the summaries of the traces that the candidate
-// search of FindTraces finds for query, bounded by the page size when query has Pagination and
-// by the search depth otherwise. A summary covers every span of its trace, and not only the
-// spans that match the query.
+// FindTraceSummaries returns the summaries of the traces matching query in one PageChunk: a
+// page in the order of traceIDPageSort for a query with Pagination, and otherwise the traces
+// that FindTraces returns. A summary covers every span of its trace, and not only the spans
+// that match the query.
 func (r *Reader) FindTraceSummaries(
 	ctx context.Context,
 	query tracestore.TraceQueryParams,
@@ -64,13 +65,13 @@ func (r *Reader) searchTraceSummaries(
 	query tracestore.TraceQueryParams,
 ) (tracestore.PageChunk[[]tracestore.TraceSummary], error) {
 	var chunk tracestore.PageChunk[[]tracestore.TraceSummary]
-	// The summary search does not page yet. Like FindTraceIDs, it serves one page bounded by
-	// the page size and refuses a token.
-	query, err := query.ReplacePaginationWithDepth()
-	if err != nil {
-		return chunk, err
+	var traceIDs []tracestore.FoundTraceID
+	var err error
+	if query.Pagination == nil {
+		traceIDs, err = r.findBoundedTraceIDs(ctx, query)
+	} else {
+		traceIDs, chunk.NextPageToken, err = r.findBoundedTraceIDPage(ctx, query)
 	}
-	traceIDs, err := r.findBoundedTraceIDs(ctx, query)
 	if err != nil {
 		return chunk, err
 	}
