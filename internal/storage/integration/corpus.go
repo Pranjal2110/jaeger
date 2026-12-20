@@ -45,8 +45,11 @@ type Corpus struct {
 	Bounded ptrace.Traces
 
 	// SubSecondWindow is two one-span traces of one service that start within the same second,
-	// for the search whose time window begins and ends inside that second.
+	// the earlier trace first, for the searches whose time window begins and ends inside that
+	// second.
 	SubSecondWindow []ptrace.Traces
+	// SubSecondWindowBase is the start of that second, which the search windows are offset from.
+	SubSecondWindowBase time.Time
 
 	// CrossService is two traces from different services that share a marker attribute, for the
 	// RFC 0013 search that carries no service name.
@@ -144,7 +147,8 @@ func BuildCorpus(t *testing.T, suiteFixtures []*QueryFixtures, caps capabilities
 		c.Duplicates = buildSyntheticTrace(t, duplicateTraceSpans, duplicateSpanFrequency, duplicateSpansService, 0xD1)
 	}
 	c.Bounded = buildBoundedTrace()
-	c.SubSecondWindow = buildSubSecondWindowTraces()
+	c.SubSecondWindowBase = time.Now().Add(-time.Hour).Truncate(time.Second)
+	c.SubSecondWindow = buildSubSecondWindowTraces(c.SubSecondWindowBase)
 	c.CrossService = buildCrossServiceTraces()
 	c.hasNonFinite = !skipsTest(caps, nonFiniteTest)
 	if c.hasNonFinite {
@@ -222,10 +226,10 @@ func buildBoundedTrace() ptrace.Traces {
 }
 
 // buildSubSecondWindowTraces are two one-span traces of one service that start 100 ms and 600 ms
-// into one second, so that a search window inside that second can hold the later trace alone. The
-// offsets are whole milliseconds, because some backends compare start times in milliseconds.
-func buildSubSecondWindowTraces() []ptrace.Traces {
-	base := time.Now().Add(-time.Hour).Truncate(time.Second)
+// into the second that starts at base, so that a search window inside that second can hold either
+// trace alone. The offsets are whole milliseconds, because some backends compare start times in
+// milliseconds.
+func buildSubSecondWindowTraces(base time.Time) []ptrace.Traces {
 	traces := make([]ptrace.Traces, 0, 2)
 	for i, offset := range []time.Duration{100 * time.Millisecond, 600 * time.Millisecond} {
 		trace := ptrace.NewTraces()

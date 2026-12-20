@@ -559,21 +559,44 @@ func (s *StorageIntegration) testFindTracesWithoutServiceName(t *testing.T) {
 		"a search with no service name must return the traces of both services")
 }
 
-// testFindTracesWithSubSecondWindow searches the service of the two traces that start within one
-// second, in a window that begins and ends inside that second and holds only the later trace.
+// testFindTracesWithSubSecondWindow searches two windows, each of which holds one of the two
+// traces built by buildSubSecondWindowTraces. The search of the first window fails for a backend
+// that drops or rounds its upper bound, and the search of the second window fails for a backend
+// that drops or rounds its lower bound.
 func (s *StorageIntegration) testFindTracesWithSubSecondWindow(t *testing.T) {
 	s.skipIfNeeded(t)
-	expected := s.Corpus.SubSecondWindow[1:]
-	start := expected[0].ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0).StartTimestamp().AsTime()
-	query := &tracestore.TraceQueryParams{
-		ServiceName:  subSecondWindowService,
-		Attributes:   pcommon.NewMap(),
-		StartTimeMin: start.Add(-200 * time.Millisecond),
-		StartTimeMax: start.Add(200 * time.Millisecond),
-		SearchDepth:  10,
+	tests := []struct {
+		name     string
+		from     time.Duration
+		to       time.Duration
+		expected []ptrace.Traces
+	}{
+		{
+			name:     "EarlierTrace",
+			from:     0,
+			to:       300 * time.Millisecond,
+			expected: s.Corpus.SubSecondWindow[:1],
+		},
+		{
+			name:     "LaterTrace",
+			from:     400 * time.Millisecond,
+			to:       800 * time.Millisecond,
+			expected: s.Corpus.SubSecondWindow[1:],
+		},
 	}
-	actual := s.findTracesByQuery(t, query, expected)
-	CompareTraceSlices(t, expected, actual)
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			query := &tracestore.TraceQueryParams{
+				ServiceName:  subSecondWindowService,
+				Attributes:   pcommon.NewMap(),
+				StartTimeMin: s.Corpus.SubSecondWindowBase.Add(test.from),
+				StartTimeMax: s.Corpus.SubSecondWindowBase.Add(test.to),
+				SearchDepth:  10,
+			}
+			actual := s.findTracesByQuery(t, query, test.expected)
+			CompareTraceSlices(t, test.expected, actual)
+		})
+	}
 }
 
 func (s *StorageIntegration) findTracesByQuery(t *testing.T, query *tracestore.TraceQueryParams, expected []ptrace.Traces) []ptrace.Traces {
