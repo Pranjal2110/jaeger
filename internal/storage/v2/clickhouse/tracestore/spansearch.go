@@ -120,7 +120,7 @@ func lowerSpanOrder(order []tracestore.SpanSortOrder) ([]sortTerm, error) {
 // values, and a continuation reads from them onward. See RFC 0016 §6.
 func (r *Reader) FindSpans(ctx context.Context, query tracestore.SpanQueryParams) iter.Seq2[tracestore.PageChunk[ptrace.Traces], error] {
 	return func(yield func(tracestore.PageChunk[ptrace.Traces], error) bool) {
-		chunk, err := r.findSpanPage(ctx, query)
+		chunk, err := r.searchSpans(ctx, query)
 		if err != nil {
 			yield(tracestore.PageChunk[ptrace.Traces]{}, err)
 			return
@@ -129,7 +129,10 @@ func (r *Reader) FindSpans(ctx context.Context, query tracestore.SpanQueryParams
 	}
 }
 
-func (r *Reader) findSpanPage(ctx context.Context, query tracestore.SpanQueryParams) (tracestore.PageChunk[ptrace.Traces], error) {
+// searchSpans is the search behind FindSpans, which only adapts the result to the iterator of the
+// storage API. The search is a separate method so that each failure returns its error; inside the
+// iterator it would have to yield the error and then return.
+func (r *Reader) searchSpans(ctx context.Context, query tracestore.SpanQueryParams) (tracestore.PageChunk[ptrace.Traces], error) {
 	var none tracestore.PageChunk[ptrace.Traces]
 	// The fingerprint covers the effective order, so a token minted for the omitted default order
 	// continues an explicit equivalent of it, and the other way round (RFC 0016 §6.4).
