@@ -46,7 +46,7 @@ func (r *Reader) FindTraceSummaries(
 		return tracestore.UnsupportedTraceSummaries{}.FindTraceSummaries(ctx, query)
 	}
 	return func(yield func(tracestore.PageChunk[[]tracestore.TraceSummary], error) bool) {
-		chunk, err := r.findTraceSummariesChunked(ctx, query)
+		chunk, err := r.searchTraceSummaries(ctx, query)
 		if err != nil {
 			yield(tracestore.PageChunk[[]tracestore.TraceSummary]{}, err)
 			return
@@ -55,10 +55,11 @@ func (r *Reader) FindTraceSummaries(
 	}
 }
 
-// findTraceSummariesChunked finds the trace summaries and returns them in one PageChunk. It runs
-// three statements, as FindTraces does: the trace IDs, their global time bounds, and the summary
-// of each trace within its own bounds.
-func (r *Reader) findTraceSummariesChunked(
+// searchTraceSummaries is the search behind FindTraceSummaries. It is a separate method so that
+// each failure returns its error; inside the iterator it would have to yield the error and then
+// return. It runs three statements, as FindTraces does: the trace IDs, their global time bounds,
+// and the summary of each trace within its own bounds.
+func (r *Reader) searchTraceSummaries(
 	ctx context.Context,
 	query tracestore.TraceQueryParams,
 ) (tracestore.PageChunk[[]tracestore.TraceSummary], error) {
