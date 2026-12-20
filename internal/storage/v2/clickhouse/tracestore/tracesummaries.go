@@ -34,7 +34,7 @@ var nativeTraceSummariesGate = featuregate.GlobalRegistry().MustRegister(
 	featuregate.WithRegisterReferenceURL("https://github.com/jaegertracing/jaeger/pull/10588"),
 )
 
-// FindTraceSummaries returns, as one chunk, the summaries of the traces that the candidate
+// FindTraceSummaries returns, in one PageChunk, the summaries of the traces that the candidate
 // search of FindTraces finds for query, bounded by the page size when query has Pagination and
 // by the search depth otherwise. A summary covers every span of its trace, and not only the
 // spans that match the query.
@@ -46,7 +46,7 @@ func (r *Reader) FindTraceSummaries(
 		return tracestore.UnsupportedTraceSummaries{}.FindTraceSummaries(ctx, query)
 	}
 	return func(yield func(tracestore.PageChunk[[]tracestore.TraceSummary], error) bool) {
-		chunk, err := r.findTraceSummaryChunk(ctx, query)
+		chunk, err := r.findTraceSummariesChunked(ctx, query)
 		if err != nil {
 			yield(tracestore.PageChunk[[]tracestore.TraceSummary]{}, err)
 			return
@@ -55,9 +55,10 @@ func (r *Reader) FindTraceSummaries(
 	}
 }
 
-// findTraceSummaryChunk runs the search in three statements, as FindTraces does: the trace IDs,
-// their global time bounds, and the summary of each trace within its own bounds.
-func (r *Reader) findTraceSummaryChunk(
+// findTraceSummariesChunked finds the trace summaries and returns them in one PageChunk. It runs
+// three statements, as FindTraces does: the trace IDs, their global time bounds, and the summary
+// of each trace within its own bounds.
+func (r *Reader) findTraceSummariesChunked(
 	ctx context.Context,
 	query tracestore.TraceQueryParams,
 ) (tracestore.PageChunk[[]tracestore.TraceSummary], error) {

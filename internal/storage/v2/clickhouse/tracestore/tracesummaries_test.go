@@ -135,7 +135,7 @@ func findTraceSummariesError(reader *Reader, query tracestore.TraceQueryParams) 
 
 // TestFindTraceSummaries_SinglePage covers a query with Pagination. The summary search does
 // not page yet, so the page size bounds the candidate search as a search depth does, and the
-// chunk carries no token. The test snapshots the statement that summarizes the traces.
+// summary search returns no token. The test snapshots the statement that summarizes the traces.
 func TestFindTraceSummaries_SinglePage(t *testing.T) {
 	conn := traceSummaryConn()
 	conn.QueryResponses[sql.SearchTraceIDsBase] = &clickhousetest.QueryResponse{
