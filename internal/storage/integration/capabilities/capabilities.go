@@ -266,8 +266,6 @@ func ClickHouse() Capabilities {
 		pagingDropsTiedSpans: true,
 		skipList: append(
 			clickHouseSkipList(),
-			// Trace summaries not supported; jaeger-query falls back to FindTraces for the e2e suite.
-			findTraceSummariesTest,
 			// The direct suite has no sampling store for ClickHouse.
 			"GetThroughput",
 			"GetLatestProbability",

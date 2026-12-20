@@ -2,7 +2,7 @@
 
 * **Status**: Implemented; graduated from [RFC 0011](../rfc/0011-trace-summary-api.md)
 * **Decided**: 2026-05-21 — delivered across five milestones, [#8604](https://github.com/jaegertracing/jaeger/pull/8604) through [#8812](https://github.com/jaegertracing/jaeger/pull/8812); storage interface reshaped afterwards in [#9067](https://github.com/jaegertracing/jaeger/pull/9067)
-* **Describes the implementation as of**: 2026-11-25
+* **Describes the implementation as of**: 2026-12-15
 
 > **Graduation note:** The proposal behind this decision — the motivation, the four alternatives weighed, and the five-milestone plan with its delivery history — lives in [RFC 0011](../rfc/0011-trace-summary-api.md). This ADR describes the summary API as it stands today.
 
@@ -22,7 +22,7 @@ The search-results screen needs only a handful of fields per trace: root service
 
 ### `FindTraceSummaries` is a method on `tracestore.Reader`
 
-Every [`tracestore.Reader`](../../internal/storage/v2/api/tracestore/reader.go) implements `FindTraceSummaries(ctx, TraceQueryParams) iter.Seq2[[]TraceSummary, error]`. A backend that cannot compute summaries natively must yield `errors.ErrUnsupported` (wrapped with `%w`) as its first error, before any batch. Embedding [`tracestore.UnsupportedTraceSummaries`](../../internal/storage/v2/api/tracestore/summary.go) supplies exactly that, so opting out costs one line — ClickHouse, Cassandra, memory, the v1 adapter and the bare Elasticsearch reader all do.
+Every [`tracestore.Reader`](../../internal/storage/v2/api/tracestore/reader.go) implements `FindTraceSummaries(ctx, TraceQueryParams) iter.Seq2[[]TraceSummary, error]`. A backend that cannot compute summaries natively must yield `errors.ErrUnsupported` (wrapped with `%w`) as its first error, before any batch. Embedding [`tracestore.UnsupportedTraceSummaries`](../../internal/storage/v2/api/tracestore/summary.go) supplies exactly that, so opting out costs one line — Cassandra, memory, the v1 adapter and the bare Elasticsearch reader all do.
 
 This replaced an optional `tracestore.SummaryReader` interface discovered by type assertion, which [#9067](https://github.com/jaegertracing/jaeger/pull/9067) deleted. The optional shape imposed a composition tax: every decorator wrapping a `Reader` had to re-detect and re-expose the capability or silently drop it, which produced a shadow `ReadMetricsDecoratorWithSummary` type and a wrapper whose mere presence encoded the capability. A required method with an embeddable default removes that class of bug — a decorator that forwards the method cannot lose the capability. The original motivation for optionality, a remote storage server without the RPC, never needed it: gRPC returns `codes.Unimplemented`, which the client normalizes to `errors.ErrUnsupported`.
 
@@ -35,6 +35,10 @@ Callers therefore see one behavior regardless of backend: the endpoint always wo
 ### Native support, and who has it
 
 Elasticsearch/OpenSearch computes summaries in a single storage-side aggregation, requiring inline Painless scripts on the cluster. When the cluster rejects scripting, the reader yields `errors.ErrUnsupported` and the query service falls back transparently.
+
+ClickHouse computes summaries with SQL aggregation over the stored spans. It needs no optional server feature, and it counts orphan spans, which Elasticsearch does not. The feature gate `jaeger.clickhouse.nativeTraceSummaries` is enabled by default. While the gate is disabled (`--feature-gates=-jaeger.clickhouse.nativeTraceSummaries`), the ClickHouse reader reports summaries as unsupported, and the query service computes them with the fallback described above.
+
+Both native implementations summarize the spans as they are stored. The adjusters that the fallback applies before it summarizes do not run, so a native summary counts a span that is stored twice as two spans and reports timestamps without the clock-skew correction. The traces also do not pass through the `OnTraceResult` hook of the [query interceptors](../../components/extension/jaegerquery/queryinterceptor/interceptor.go), because a native summary search loads no spans: a trace that an interceptor drops in the fallback still has a native summary. A policy that must hold on summaries is expressed in `OnTraceQuery`, which runs before every summary search.
 
 The remote storage gRPC adapter forwards the RPC and translates `codes.Unimplemented` into `errors.ErrUnsupported`. For server-streaming RPCs the server's status arrives on the first `Recv()` rather than at stream open, which the client iterator handles.
 
@@ -71,5 +75,6 @@ The endpoint backs the UI search screen, which no longer aggregates full traces 
 * Query service and fallback: [`querysvc/service.go`](../../cmd/jaeger/internal/extension/jaegerquery/querysvc/service.go)
 * gRPC and HTTP v3 handlers: [`internal/apiv3/`](../../cmd/jaeger/internal/extension/jaegerquery/internal/apiv3/)
 * Native Elasticsearch aggregation: [`internal/storage/v2/elasticsearch/tracestore/summary.go`](../../internal/storage/v2/elasticsearch/tracestore/summary.go)
+* Native ClickHouse aggregation: [`internal/storage/v2/clickhouse/tracestore/tracesummaries.go`](../../internal/storage/v2/clickhouse/tracestore/tracesummaries.go)
 * Remote storage adapter: [`internal/storage/v2/grpc/`](../../internal/storage/v2/grpc/)
 * Integration-test opt-out: [`internal/storage/integration/capabilities/capabilities.go`](../../internal/storage/integration/capabilities/capabilities.go)

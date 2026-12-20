@@ -63,10 +63,6 @@ type ReaderConfig struct {
 }
 
 type Reader struct {
-	// ClickHouse does not compute trace summaries natively yet; fall back to
-	// FindTraces + client-side aggregation.
-	tracestore.UnsupportedTraceSummaries
-
 	conn          driver.Conn
 	config        ReaderConfig
 	attrMetaCache cache.Cache
@@ -321,8 +317,8 @@ func (r *Reader) FindTraceIDs(
 	}
 }
 
-// findBoundedTraceIDs runs the search and attaches each trace's global bounds. FindTraces and
-// FindTraceIDs both call it.
+// findBoundedTraceIDs runs the search and attaches each trace's global bounds. Every trace
+// search of the reader calls it.
 func (r *Reader) findBoundedTraceIDs(ctx context.Context, query tracestore.TraceQueryParams) ([]tracestore.FoundTraceID, error) {
 	ids, err := r.queryCandidateTraceIDs(ctx, query)
 	if err != nil {
