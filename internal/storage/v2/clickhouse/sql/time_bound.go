@@ -20,8 +20,8 @@ var (
 // an inequality bound on a DateTime64(9) column. The statement takes a number because
 // clickhouse-go renders a time.Time argument at seconds precision. A bound before
 // MinUnixNanoTime or after MaxUnixNanoTime is replaced with that limit, because the result of
-// the UnixNano method is undefined for it. The limit selects the same rows as the bound,
-// because no value of the column lies beyond the limit.
+// the UnixNano method is undefined for it. The limit selects the same rows as the bound, except
+// that a row stored at exactly the limit instant can be selected by one and not by the other.
 func TimeBoundUnixNano(bound time.Time) int64 {
 	switch {
 	case bound.Before(MinUnixNanoTime):
